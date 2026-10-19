@@ -19,7 +19,7 @@ ORDER_COUNT = 20
 ALLOWED_TRANSITIONS = {
     "queued": {"running"},
     "running": {"recovering", "completed"},
-    "recovering": {"completed"},
+    "recovering": {"completed", "needs_review"},
 }
 
 
@@ -29,6 +29,13 @@ def now() -> str:
 
 class CreateRun(BaseModel):
     name: str = Field(default="REVIVA deterministic workflow")
+    # These optional controls are deliberately additive: an old request still
+    # runs the original order-13 timeout-after-effect demonstration.
+    failure_mode: str | None = None
+    ambiguous_outcomes: int = Field(default=0, ge=0)
+    repeated_ambiguous_outcomes: int = Field(default=0, ge=0)
+    unresolved: bool = False
+    failure_injection: str | dict[str, Any] | None = None
 
 
 class Store:
@@ -50,7 +57,8 @@ class Store:
                 CREATE TABLE IF NOT EXISTS runs (
                   id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL,
                   created_at TEXT NOT NULL, completed_at TEXT, replay_of TEXT,
-                  lesson_id TEXT
+                  lesson_id TEXT, failure_mode TEXT, ambiguous_outcomes INTEGER NOT NULL DEFAULT 0,
+                  unresolved INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS events (
                   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
@@ -91,6 +99,15 @@ class Store:
             if "request_fingerprint" not in columns:
                 db.execute("ALTER TABLE effects ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT 'legacy'")
                 db.commit()
+            run_columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            for column, definition in (
+                ("failure_mode", "TEXT"),
+                ("ambiguous_outcomes", "INTEGER NOT NULL DEFAULT 0"),
+                ("unresolved", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in run_columns:
+                    db.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
+            db.commit()
 
     def event(self, db, run_id, order_no, operation, event_type, message, data=None):
         sequence = db.execute("SELECT COALESCE(MAX(sequence), 0)+1 FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
@@ -123,7 +140,8 @@ def verification(db, run_id: str) -> dict[str, Any]:
         {"key": "orders", "label": "20 expected orders processed", "passed": effect_count == expected},
         {"key": "operations", "label": "One payment, inventory, and fulfillment per order", "passed": operation_counts == {"payment": 20, "inventory": 20, "fulfillment": 20}},
         {"key": "duplicates", "label": "No duplicate side effects", "passed": duplicate_effects == 0},
-        {"key": "recovery", "label": "Recovery stayed within retry limit", "passed": True},
+        {"key": "recovery", "label": "Recovery stayed within retry limit", "passed": db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()[0] != "needs_review"},
+        {"key": "complete", "label": "All effects are committed and the run is resolved", "passed": effect_count == expected and operation_counts == {"payment": 20, "inventory": 20, "fulfillment": 20}},
     ]
     return {
         "passed": all(check["passed"] for check in checks),
@@ -151,8 +169,33 @@ def effect(db, run_id: str, order_no: int, operation: str, *, ambiguous=False, r
     return db.execute("SELECT * FROM effects WHERE idempotency_key=?", (key,)).fetchone()
 
 
-def run_workflow(run_id: str, lesson_id: str | None = None):
+def _failure_config(failure_mode=None, ambiguous_outcomes=0, unresolved=False, failure_injection=None):
+    mode = failure_mode
+    count = ambiguous_outcomes
+    forced_unresolved = unresolved
+    if isinstance(failure_injection, str):
+        mode = mode or failure_injection
+    elif isinstance(failure_injection, dict):
+        mode = mode or failure_injection.get("mode") or failure_injection.get("type") or failure_injection.get("failure_mode")
+        count = max(count, int(failure_injection.get("ambiguous_outcomes", failure_injection.get("repeated_ambiguous_outcomes", failure_injection.get("repetitions", 0))) or 0))
+        forced_unresolved = forced_unresolved or bool(failure_injection.get("unresolved", False))
+    if mode in ("unresolved", "needs_review"):
+        forced_unresolved = True
+    if mode == "repeated_ambiguous_outcomes" and count == 0:
+        count = MAX_RETRIES + 1
+    return mode, count, forced_unresolved
+
+
+def run_workflow(run_id: str, lesson_id: str | None = None, *, failure_mode=None,
+                 ambiguous_outcomes=0, repeated_ambiguous_outcomes=0, unresolved=False, failure_injection=None):
     with closing(store.connect()) as db:
+        stored = db.execute("SELECT failure_mode, ambiguous_outcomes, unresolved FROM runs WHERE id=?", (run_id,)).fetchone()
+        if not stored:
+            raise ValueError("run does not exist")
+        failure_mode = failure_mode if failure_mode is not None else stored["failure_mode"]
+        ambiguous_outcomes = max(ambiguous_outcomes, repeated_ambiguous_outcomes, stored["ambiguous_outcomes"] or 0)
+        unresolved = unresolved or bool(stored["unresolved"])
+        failure_mode, ambiguous_outcomes, unresolved = _failure_config(failure_mode, ambiguous_outcomes, unresolved, failure_injection)
         transition(db, run_id, "running")
         db.execute("UPDATE runs SET lesson_id=? WHERE id=?", (lesson_id, run_id))
         store.event(db, run_id, None, None, "run_started", "Deterministic 20-order workflow started")
@@ -160,26 +203,54 @@ def run_workflow(run_id: str, lesson_id: str | None = None):
             store.event(db, run_id, order_no, None, "order_started", f"Order {order_no} started")
             for operation in ("payment", "inventory", "fulfillment"):
                 store.event(db, run_id, order_no, operation, "operation_started", f"{operation} started")
-                effect(db, run_id, order_no, operation, ambiguous=(order_no == 13 and operation == "fulfillment" and lesson_id is None))
-                if order_no == 13 and operation == "fulfillment" and lesson_id is None:
+                injected = order_no == 13 and operation == "fulfillment" and lesson_id is None
+                # A pre-commit ambiguity has no effect to reconcile, so it may
+                # retry up to the configured limit. A post-commit ambiguity is
+                # always reconciled immediately and never re-applied.
+                before = injected and failure_mode in ("timeout_before_effect", "repeated_ambiguous_outcomes", "unresolved", "needs_review")
+                after = injected and failure_mode in (None, "timeout_after_effect")
+                if before or (unresolved and injected):
+                    store.event(db, run_id, order_no, operation, "timeout_ambiguous", "Timeout before effect; outcome is unknown", {"failure_mode": "timeout_before_effect"})
+                else:
+                    effect(db, run_id, order_no, operation, ambiguous=after)
+                if injected and (before or after or unresolved):
                     # Recovery is deliberately bounded: reconstruct once, then reuse the
                     # committed key rather than issuing a second external effect.
                     transition(db, run_id, "recovering")
                     store.event(db, run_id, order_no, operation, "recovery_started", "Reconstructing ambiguous fulfillment outcome", {"max_retries": MAX_RETRIES})
-                    effect(db, run_id, order_no, operation)
-                    store.event(db, run_id, order_no, operation, "recovery_reconstructed", "Committed effect found; retry suppressed", {"retry_count": 0})
+                    retry_count = 0
+                    while retry_count < MAX_RETRIES:
+                        existing = db.execute("SELECT 1 FROM effects WHERE idempotency_key=?", (f"reviva:{run_id}:order:{order_no}:{operation}",)).fetchone()
+                        if existing:
+                            store.event(db, run_id, order_no, operation, "recovery_reconstructed", "Committed effect found; retry suppressed", {"retry_count": retry_count})
+                            break
+                        retry_count += 1
+                        still_ambiguous = unresolved or (before and retry_count <= ambiguous_outcomes)
+                        if still_ambiguous:
+                            store.event(db, run_id, order_no, operation, "timeout_ambiguous", "Recovery attempt remained unresolved", {"retry_count": retry_count, "max_retries": MAX_RETRIES})
+                            continue
+                        effect(db, run_id, order_no, operation)
+                    else:
+                        transition(db, run_id, "needs_review")
+                        store.event(db, run_id, order_no, operation, "needs_review", "Outcome could not be resolved within retry limit", {"max_retries": MAX_RETRIES})
+                        db.commit()
+                        return
+                    if not db.execute("SELECT 1 FROM effects WHERE idempotency_key=?", (f"reviva:{run_id}:order:{order_no}:{operation}",)).fetchone():
+                        transition(db, run_id, "needs_review")
+                        db.commit()
+                        return
                 store.event(db, run_id, order_no, operation, "operation_verified", f"{operation} independently verified", {"idempotent": True})
             store.event(db, run_id, order_no, None, "order_completed", f"Order {order_no} completed")
 
         incident = db.execute("SELECT * FROM incidents WHERE run_id=?", (run_id,)).fetchone()
-        if lesson_id is None:
+        if lesson_id is None and not unresolved:
             incident_id = str(uuid.uuid4())
             db.execute("INSERT INTO incidents VALUES(?,?,?,?,?,?,?,?)", (incident_id, run_id, 13, "ambiguous_timeout", "resolved", "Fulfillment timed out after its effect committed", now(), now()))
             lesson_id = str(uuid.uuid4())
             db.execute("INSERT INTO lessons VALUES(?,?,?,?,?,?)", (lesson_id, incident_id, "Verify before retry", "Reconstruct committed effects by stable idempotency key before retrying a timed-out operation.", 1, now()))
             store.event(db, run_id, 13, "fulfillment", "incident_resolved", "Recovery reconstructed the committed fulfillment and avoided a duplicate")
             db.execute("UPDATE runs SET lesson_id=? WHERE id=?", (lesson_id, run_id))
-        else:
+        elif lesson_id is not None:
             store.event(db, run_id, 13, "fulfillment", "lesson_applied", "Prior verified lesson applied during replay", {"lesson_id": lesson_id})
         transition(db, run_id, "completed")
         db.execute("UPDATE runs SET completed_at=? WHERE id=?", (now(), run_id))
@@ -207,9 +278,10 @@ def create_run(payload: CreateRun | None = None):
     payload = payload or CreateRun()
     run_id = str(uuid.uuid4())
     with closing(store.connect()) as db:
-        db.execute("INSERT INTO runs(id,name,status,created_at) VALUES(?,?,?,?)", (run_id, payload.name, "queued", now()))
+        mode, count, forced_unresolved = _failure_config(payload.failure_mode, max(payload.ambiguous_outcomes, payload.repeated_ambiguous_outcomes), payload.unresolved, payload.failure_injection)
+        db.execute("INSERT INTO runs(id,name,status,created_at,failure_mode,ambiguous_outcomes,unresolved) VALUES(?,?,?,?,?,?,?)", (run_id, payload.name, "queued", now(), mode, count, int(forced_unresolved)))
         db.commit()
-    run_workflow(run_id)
+    run_workflow(run_id, failure_mode=mode, ambiguous_outcomes=count, unresolved=forced_unresolved)
     return get_run(run_id)
 
 

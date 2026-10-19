@@ -121,3 +121,34 @@ def test_incompatible_request_cannot_reuse_idempotency_key(client):
     with module.store.connect() as db:
         with pytest.raises(ValueError, match="incompatible request"):
             module.effect(db, run["id"], 13, "fulfillment", request_fingerprint="different-business-request")
+
+
+def test_timeout_before_effect_retries_then_commits_once(client):
+    run = client.post("/api/runs", json={"failure_mode": "timeout_before_effect", "ambiguous_outcomes": 1}).json()
+    assert run["status"] == "completed"
+    assert run["effect_count"] == 60
+    assert run["verification"]["duplicate_effects"] == 0
+    events = client.get(f"/api/runs/{run['id']}/timeline").json()["events"]
+    order_13 = [event for event in events if event["order_no"] == 13 and event["operation"] == "fulfillment"]
+    assert sum(event["event_type"] == "timeout_ambiguous" for event in order_13) == 2
+    assert any(event["event_type"] == "effect_committed" for event in order_13)
+
+
+def test_repeated_ambiguity_exhausts_retry_limit_and_needs_review(client):
+    run = client.post("/api/runs", json={"failure_mode": "repeated_ambiguous_outcomes"}).json()
+    assert run["status"] == "needs_review"
+    assert run["verification"]["passed"] is False
+    assert run["verification"]["duplicate_effects"] == 0
+    assert run["effect_count"] == 38
+    events = client.get(f"/api/runs/{run['id']}/timeline").json()["events"]
+    assert any(event["event_type"] == "needs_review" for event in events)
+    recovery_ambiguities = [event for event in events if event["event_type"] == "timeout_ambiguous" and event["data"].get("retry_count")]
+    assert len(recovery_ambiguities) == 3
+
+
+def test_explicit_unresolved_state_never_reports_success(client):
+    run = client.post("/api/runs", json={"failure_mode": "unresolved"}).json()
+    assert run["status"] == "needs_review"
+    assert run["verification"]["passed"] is False
+    recovery_check = next(check for check in run["verification"]["checks"] if check["key"] == "recovery")
+    assert recovery_check["passed"] is False

@@ -43,6 +43,16 @@ Tests use temporary SQLite databases and make no network calls or external servi
 
 All business operations are synthetic and deterministic. The MVP intentionally avoids real payments, customer data, external integrations, automatic compensation, and unbounded retries.
 
+### Failure-injection regression cases
+
+`POST /api/runs` accepts optional deterministic controls for safety testing:
+
+```json
+{"failure_mode":"timeout_before_effect","ambiguous_outcomes":1}
+```
+
+Supported modes include `timeout_before_effect`, `timeout_after_effect`, `repeated_ambiguous_outcomes`, and `unresolved`. Pre-commit ambiguity retries only within `MAX_RETRIES`; an unresolved outcome becomes `needs_review` and cannot pass verification. Post-commit ambiguity is reconciled by idempotency key before any retry.
+
 ## Docker
 
 ```bash
