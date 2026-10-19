@@ -57,6 +57,23 @@ function renderTimeline(events = []) {
   $('#timeline').innerHTML = rows.map(event => `<div class="timeline-item ${event.status || event.state || ''}"><span class="timeline-mark"></span><div><strong>${escapeHtml(event.name || event.step || event.event || event.event_type || 'Run event')}</strong><small>${escapeHtml(event.detail || event.message || '')}</small></div><span class="timeline-time">${escapeHtml(event.time || event.timestamp || event.created_at || '—')}</span></div>`).join('');
 }
 
+function renderOrders(orders = []) {
+  const grid = $('#order-grid');
+  if (!grid) return;
+  if (!orders.length) {
+    $('#orders-total').textContent = '0 / 20';
+    grid.innerHTML = '<div class="orders-empty">Run the workflow to inspect all 20 orders.</div>';
+    return;
+  }
+  const completed = orders.filter(order => Number(order.effects || 0) === 3 && Number(order.committed || 0) === 3).length;
+  $('#orders-total').textContent = `${completed} / ${orders.length}`;
+  grid.innerHTML = orders.map(order => {
+    const effects = Number(order.effects || 0);
+    const complete = effects === 3 && Number(order.committed || 0) === 3;
+    return `<div class="order-cell ${complete ? 'complete' : 'partial'}"><span class="order-number">${String(order.order_no).padStart(2, '0')}</span><div><strong>Order ${escapeHtml(order.order_no)}</strong><small>${effects} / 3 effects committed</small></div><b>${complete ? 'PASS' : 'OPEN'}</b></div>`;
+  }).join('');
+}
+
 function renderRun(run, events = []) {
   state.run = run;
   if (!run) { $('#run-empty').classList.remove('hidden'); $('#run-detail').classList.add('hidden'); return; }
@@ -67,6 +84,7 @@ function renderRun(run, events = []) {
   $('#run-id').textContent = run.id || run.run_id || '—'; $('#run-duration').textContent = formatDuration(run.duration || run.duration_seconds); $('#run-strategy').textContent = run.strategy || run.recovery_strategy || (run.replay_of ? 'Verified lesson · reconcile then resume' : 'Reconcile then resume');
   $('#replay-button').classList.toggle('hidden', !(status === 'completed' || status === 'success' || status === 'succeeded'));
   renderTimeline(events);
+  renderOrders(Array.isArray(run.orders) ? run.orders : []);
   const verification = run.verification || {};
   const passed = Array.isArray(verification.checks) ? verification.checks.filter(check => check.passed).length : ((status === 'completed' || status === 'success' || status === 'succeeded') ? 4 : 2);
   const total = Array.isArray(verification.checks) ? verification.checks.length : 4;

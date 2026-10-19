@@ -64,6 +64,7 @@ def test_static_dashboard_is_served_by_same_process(client):
     response = client.get("/")
     assert response.status_code == 200
     assert "REVIVA" in response.text
+    assert "order-grid" in response.text
 
 
 def test_verification_failure_is_not_reported_as_success(client):
