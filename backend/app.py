@@ -16,6 +16,11 @@ from pydantic import BaseModel, Field
 DB_PATH = Path(os.getenv("REVIVA_DB_PATH", Path(__file__).with_name("reviva.db")))
 MAX_RETRIES = 3
 ORDER_COUNT = 20
+ALLOWED_TRANSITIONS = {
+    "queued": {"running"},
+    "running": {"recovering", "completed"},
+    "recovering": {"completed"},
+}
 
 
 def now() -> str:
@@ -54,13 +59,20 @@ class Store:
                   created_at TEXT NOT NULL, UNIQUE(run_id, sequence),
                   FOREIGN KEY(run_id) REFERENCES runs(id)
                 );
-                CREATE TABLE IF NOT EXISTS effects (
-                  id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
-                  order_no INTEGER NOT NULL, operation TEXT NOT NULL,
-                  idempotency_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
-                  attempts INTEGER NOT NULL DEFAULT 1, committed_at TEXT NOT NULL,
+                 CREATE TABLE IF NOT EXISTS effects (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
+                   order_no INTEGER NOT NULL, operation TEXT NOT NULL,
+                   idempotency_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL,
+                   request_fingerprint TEXT NOT NULL,
+                   attempts INTEGER NOT NULL DEFAULT 1, committed_at TEXT NOT NULL,
                   FOREIGN KEY(run_id) REFERENCES runs(id)
-                );
+                 );
+                 CREATE TRIGGER IF NOT EXISTS events_immutable_update
+                   BEFORE UPDATE ON events
+                   BEGIN SELECT RAISE(ABORT, 'execution events are immutable'); END;
+                 CREATE TRIGGER IF NOT EXISTS events_immutable_delete
+                   BEFORE DELETE ON events
+                   BEGIN SELECT RAISE(ABORT, 'execution events are immutable'); END;
                 CREATE TABLE IF NOT EXISTS incidents (
                   id TEXT PRIMARY KEY, run_id TEXT NOT NULL, order_no INTEGER NOT NULL,
                   kind TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL,
@@ -75,6 +87,10 @@ class Store:
                 """
             )
             db.commit()
+            columns = {row[1] for row in db.execute("PRAGMA table_info(effects)")}
+            if "request_fingerprint" not in columns:
+                db.execute("ALTER TABLE effects ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT 'legacy'")
+                db.commit()
 
     def event(self, db, run_id, order_no, operation, event_type, message, data=None):
         sequence = db.execute("SELECT COALESCE(MAX(sequence), 0)+1 FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
@@ -118,14 +134,17 @@ def verification(db, run_id: str) -> dict[str, Any]:
     }
 
 
-def effect(db, run_id: str, order_no: int, operation: str, *, ambiguous=False):
+def effect(db, run_id: str, order_no: int, operation: str, *, ambiguous=False, request_fingerprint: str | None = None):
     key = f"reviva:{run_id}:order:{order_no}:{operation}"
+    fingerprint = request_fingerprint or f"order:{order_no}:{operation}:v1"
     existing = db.execute("SELECT * FROM effects WHERE idempotency_key=?", (key,)).fetchone()
     if existing:
+        if existing["request_fingerprint"] not in (fingerprint, "legacy"):
+            raise ValueError("incompatible request reused an idempotency key")
         store.event(db, run_id, order_no, operation, "effect_reused", "Existing effect confirmed by idempotency key", {"key": key})
         return existing
-    db.execute("INSERT INTO effects(run_id,order_no,operation,idempotency_key,status,committed_at) VALUES(?,?,?,?,?,?)",
-               (run_id, order_no, operation, key, "committed", now()))
+    db.execute("INSERT INTO effects(run_id,order_no,operation,idempotency_key,status,request_fingerprint,committed_at) VALUES(?,?,?,?,?,?,?)",
+               (run_id, order_no, operation, key, "committed", fingerprint, now()))
     store.event(db, run_id, order_no, operation, "effect_committed", "External effect committed", {"key": key})
     if ambiguous:
         store.event(db, run_id, order_no, operation, "timeout_ambiguous", "Timeout after commit; outcome is unknown", {"key": key})
@@ -134,7 +153,8 @@ def effect(db, run_id: str, order_no: int, operation: str, *, ambiguous=False):
 
 def run_workflow(run_id: str, lesson_id: str | None = None):
     with closing(store.connect()) as db:
-        db.execute("UPDATE runs SET status='running', lesson_id=? WHERE id=?", (lesson_id, run_id))
+        transition(db, run_id, "running")
+        db.execute("UPDATE runs SET lesson_id=? WHERE id=?", (lesson_id, run_id))
         store.event(db, run_id, None, None, "run_started", "Deterministic 20-order workflow started")
         for order_no in range(1, ORDER_COUNT + 1):
             store.event(db, run_id, order_no, None, "order_started", f"Order {order_no} started")
@@ -144,6 +164,7 @@ def run_workflow(run_id: str, lesson_id: str | None = None):
                 if order_no == 13 and operation == "fulfillment" and lesson_id is None:
                     # Recovery is deliberately bounded: reconstruct once, then reuse the
                     # committed key rather than issuing a second external effect.
+                    transition(db, run_id, "recovering")
                     store.event(db, run_id, order_no, operation, "recovery_started", "Reconstructing ambiguous fulfillment outcome", {"max_retries": MAX_RETRIES})
                     effect(db, run_id, order_no, operation)
                     store.event(db, run_id, order_no, operation, "recovery_reconstructed", "Committed effect found; retry suppressed", {"retry_count": 0})
@@ -160,9 +181,20 @@ def run_workflow(run_id: str, lesson_id: str | None = None):
             db.execute("UPDATE runs SET lesson_id=? WHERE id=?", (lesson_id, run_id))
         else:
             store.event(db, run_id, 13, "fulfillment", "lesson_applied", "Prior verified lesson applied during replay", {"lesson_id": lesson_id})
-        db.execute("UPDATE runs SET status='completed', completed_at=? WHERE id=?", (now(), run_id))
+        transition(db, run_id, "completed")
+        db.execute("UPDATE runs SET completed_at=? WHERE id=?", (now(), run_id))
         store.event(db, run_id, None, None, "run_completed", "Workflow completed")
         db.commit()
+
+
+def transition(db, run_id: str, next_state: str) -> None:
+    current = db.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()
+    if not current:
+        raise ValueError("run does not exist")
+    current_state = current["status"]
+    if next_state not in ALLOWED_TRANSITIONS.get(current_state, set()):
+        raise ValueError(f"invalid run transition: {current_state} -> {next_state}")
+    db.execute("UPDATE runs SET status=? WHERE id=?", (next_state, run_id))
 
 
 @app.get("/health")

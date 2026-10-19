@@ -1,4 +1,5 @@
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -83,3 +84,40 @@ def test_idempotent_effect_request_reuses_existing_effect(client):
         db.commit()
         after = db.execute("SELECT COUNT(*) FROM effects WHERE run_id=?", (run["id"],)).fetchone()[0]
     assert before == after == 60
+
+
+def test_verified_lesson_survives_store_restart_and_unverified_lesson_is_rejected(client, tmp_path):
+    run = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["Store"])
+    restarted = module.Store(module.DB_PATH)
+    with restarted.connect() as db:
+        lesson = db.execute("SELECT id, verified FROM lessons WHERE id=?", (run["lesson_id"],)).fetchone()
+        assert lesson["verified"] == 1
+        db.execute("UPDATE lessons SET verified=0 WHERE id=?", (run["lesson_id"],))
+        db.commit()
+    response = client.post(f"/api/runs/{run['id']}/replay")
+    assert response.status_code == 409
+
+
+def test_execution_events_are_immutable(client):
+    run = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["store"])
+    with pytest.raises(sqlite3.IntegrityError):
+        with module.store.connect() as db:
+            db.execute("UPDATE events SET message='tampered' WHERE run_id=? AND sequence=1", (run["id"],))
+
+
+def test_invalid_run_transition_is_rejected(client):
+    run = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["store", "transition"])
+    with module.store.connect() as db:
+        with pytest.raises(ValueError, match="invalid run transition"):
+            module.transition(db, run["id"], "running")
+
+
+def test_incompatible_request_cannot_reuse_idempotency_key(client):
+    run = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["store", "effect"])
+    with module.store.connect() as db:
+        with pytest.raises(ValueError, match="incompatible request"):
+            module.effect(db, run["id"], 13, "fulfillment", request_fingerprint="different-business-request")
