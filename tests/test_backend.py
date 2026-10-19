@@ -1,5 +1,7 @@
 import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -152,3 +154,62 @@ def test_explicit_unresolved_state_never_reports_success(client):
     assert run["verification"]["passed"] is False
     recovery_check = next(check for check in run["verification"]["checks"] if check["key"] == "recovery")
     assert recovery_check["passed"] is False
+
+
+def test_replay_discovers_matching_lesson_not_source_run_pointer(client):
+    first = client.post("/api/runs").json()
+    second = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["store"])
+    with module.store.connect() as db:
+        db.execute("UPDATE runs SET lesson_id=NULL WHERE id=?", (second["id"],))
+        db.commit()
+    replay = client.post(f"/api/runs/{second['id']}/replay")
+    assert replay.status_code == 201
+    result = replay.json()
+    assert result["matched_lesson_id"] in {first["lesson_id"], second["lesson_id"]}
+    assert result["lesson_match"] is True
+    events = client.get(f"/api/runs/{result['id']}/timeline").json()["events"]
+    assert any(event["event_type"] == "lesson_match" for event in events)
+
+
+def test_matching_lesson_survives_a_fresh_application_process(client, tmp_path):
+    source = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["DB_PATH"])
+    script = (
+        "from fastapi.testclient import TestClient; "
+        "from backend.app import app; "
+        f"c=TestClient(app); r=c.post('/api/runs/{source['id']}/replay'); "
+        "print(r.status_code, r.json().get('lesson_match'), r.json().get('matched_lesson_id'))"
+    )
+    env = os.environ.copy()
+    env["REVIVA_DB_PATH"] = str(module.DB_PATH)
+    completed = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
+    assert completed.stdout.strip().split()[0:2] == ["201", "True"]
+
+
+def test_incompatible_persisted_lesson_is_not_reused(client):
+    source = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["store"])
+    with module.store.connect() as db:
+        db.execute("UPDATE lessons SET failure_class='different_failure', scenario_signature='incompatible' WHERE id=?", (source["lesson_id"],))
+        db.commit()
+    response = client.post(f"/api/runs/{source['id']}/replay")
+    assert response.status_code == 409
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("workflow_type", "other_workflow"),
+        ("failure_class", "other_failure"),
+        ("operation", "payment"),
+        ("scenario_signature", "wrong_signature"),
+    ],
+)
+def test_each_lesson_match_dimension_is_required(client, field, value):
+    source = client.post("/api/runs").json()
+    module = __import__("backend.app", fromlist=["store"])
+    with module.store.connect() as db:
+        db.execute(f"UPDATE lessons SET {field}=? WHERE id=?", (value, source["lesson_id"]))
+        db.commit()
+    assert client.post(f"/api/runs/{source['id']}/replay").status_code == 409

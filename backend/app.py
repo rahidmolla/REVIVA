@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import sqlite3
 import uuid
@@ -16,6 +17,8 @@ from pydantic import BaseModel, Field
 DB_PATH = Path(os.getenv("REVIVA_DB_PATH", Path(__file__).with_name("reviva.db")))
 MAX_RETRIES = 3
 ORDER_COUNT = 20
+WORKFLOW_TYPE = "deterministic_order_workflow"
+LESSON_OPERATION = "fulfillment"
 ALLOWED_TRANSITIONS = {
     "queued": {"running"},
     "running": {"recovering", "completed"},
@@ -25,6 +28,20 @@ ALLOWED_TRANSITIONS = {
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def failure_class(failure_mode: str | None) -> str:
+    """Return the stable class used to decide whether a lesson is compatible."""
+    return failure_mode or "timeout_after_effect"
+
+
+def scenario_signature(workflow_type: str, failure: str, operation: str) -> str:
+    payload = json.dumps(
+        {"failure_class": failure, "operation": operation, "workflow_type": workflow_type},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 class CreateRun(BaseModel):
@@ -81,17 +98,25 @@ class Store:
                  CREATE TRIGGER IF NOT EXISTS events_immutable_delete
                    BEFORE DELETE ON events
                    BEGIN SELECT RAISE(ABORT, 'execution events are immutable'); END;
-                CREATE TABLE IF NOT EXISTS incidents (
-                  id TEXT PRIMARY KEY, run_id TEXT NOT NULL, order_no INTEGER NOT NULL,
-                  kind TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL,
-                  created_at TEXT NOT NULL, resolved_at TEXT,
-                  FOREIGN KEY(run_id) REFERENCES runs(id)
-                );
-                CREATE TABLE IF NOT EXISTS lessons (
-                  id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, title TEXT NOT NULL,
-                  guidance TEXT NOT NULL, verified INTEGER NOT NULL, created_at TEXT NOT NULL,
-                  FOREIGN KEY(incident_id) REFERENCES incidents(id)
-                );
+                 CREATE TABLE IF NOT EXISTS incidents (
+                   id TEXT PRIMARY KEY, run_id TEXT NOT NULL, order_no INTEGER NOT NULL,
+                   kind TEXT NOT NULL, status TEXT NOT NULL, summary TEXT NOT NULL,
+                   created_at TEXT NOT NULL, resolved_at TEXT,
+                   workflow_type TEXT NOT NULL DEFAULT 'deterministic_order_workflow',
+                   failure_class TEXT NOT NULL DEFAULT 'timeout_after_effect',
+                   operation TEXT NOT NULL DEFAULT 'fulfillment',
+                   scenario_signature TEXT,
+                   FOREIGN KEY(run_id) REFERENCES runs(id)
+                 );
+                 CREATE TABLE IF NOT EXISTS lessons (
+                   id TEXT PRIMARY KEY, incident_id TEXT NOT NULL, title TEXT NOT NULL,
+                   guidance TEXT NOT NULL, verified INTEGER NOT NULL, created_at TEXT NOT NULL,
+                   workflow_type TEXT NOT NULL DEFAULT 'deterministic_order_workflow',
+                   failure_class TEXT NOT NULL DEFAULT 'timeout_after_effect',
+                   operation TEXT NOT NULL DEFAULT 'fulfillment',
+                   scenario_signature TEXT,
+                   FOREIGN KEY(incident_id) REFERENCES incidents(id)
+                 );
                 """
             )
             db.commit()
@@ -107,6 +132,29 @@ class Store:
             ):
                 if column not in run_columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {column} {definition}")
+            incident_columns = {row[1] for row in db.execute("PRAGMA table_info(incidents)")}
+            for column, definition in (
+                ("workflow_type", "TEXT NOT NULL DEFAULT 'deterministic_order_workflow'"),
+                ("failure_class", "TEXT NOT NULL DEFAULT 'timeout_after_effect'"),
+                ("operation", "TEXT NOT NULL DEFAULT 'fulfillment'"),
+                ("scenario_signature", "TEXT"),
+            ):
+                if column not in incident_columns:
+                    db.execute(f"ALTER TABLE incidents ADD COLUMN {column} {definition}")
+            lesson_columns = {row[1] for row in db.execute("PRAGMA table_info(lessons)")}
+            for column, definition in (
+                ("workflow_type", "TEXT NOT NULL DEFAULT 'deterministic_order_workflow'"),
+                ("failure_class", "TEXT NOT NULL DEFAULT 'timeout_after_effect'"),
+                ("operation", "TEXT NOT NULL DEFAULT 'fulfillment'"),
+                ("scenario_signature", "TEXT"),
+            ):
+                if column not in lesson_columns:
+                    db.execute(f"ALTER TABLE lessons ADD COLUMN {column} {definition}")
+            # Legacy rows receive the same canonical signature as newly-created rows.
+            for table in ("incidents", "lessons"):
+                rows = db.execute(f"SELECT id, workflow_type, failure_class, operation FROM {table} WHERE scenario_signature IS NULL").fetchall()
+                for row in rows:
+                    db.execute(f"UPDATE {table} SET scenario_signature=? WHERE id=?", (scenario_signature(row[1], row[2], row[3]), row[0]))
             db.commit()
 
     def event(self, db, run_id, order_no, operation, event_type, message, data=None):
@@ -186,6 +234,17 @@ def _failure_config(failure_mode=None, ambiguous_outcomes=0, unresolved=False, f
     return mode, count, forced_unresolved
 
 
+def find_matching_lesson(db, workflow_type: str, failure: str, operation: str):
+    signature = scenario_signature(workflow_type, failure, operation)
+    return db.execute(
+        """SELECT l.* FROM lessons l
+           WHERE l.verified=1 AND l.workflow_type=? AND l.failure_class=?
+             AND l.operation=? AND l.scenario_signature=?
+           ORDER BY l.created_at ASC, l.id ASC LIMIT 1""",
+        (workflow_type, failure, operation, signature),
+    ).fetchone()
+
+
 def run_workflow(run_id: str, lesson_id: str | None = None, *, failure_mode=None,
                  ambiguous_outcomes=0, repeated_ambiguous_outcomes=0, unresolved=False, failure_injection=None):
     with closing(store.connect()) as db:
@@ -196,6 +255,10 @@ def run_workflow(run_id: str, lesson_id: str | None = None, *, failure_mode=None
         ambiguous_outcomes = max(ambiguous_outcomes, repeated_ambiguous_outcomes, stored["ambiguous_outcomes"] or 0)
         unresolved = unresolved or bool(stored["unresolved"])
         failure_mode, ambiguous_outcomes, unresolved = _failure_config(failure_mode, ambiguous_outcomes, unresolved, failure_injection)
+        if lesson_id is not None:
+            matched = find_matching_lesson(db, WORKFLOW_TYPE, failure_class(failure_mode), LESSON_OPERATION)
+            if not matched or matched["id"] != lesson_id:
+                raise ValueError("lesson is unverified or incompatible with this workflow scenario")
         transition(db, run_id, "running")
         db.execute("UPDATE runs SET lesson_id=? WHERE id=?", (lesson_id, run_id))
         store.event(db, run_id, None, None, "run_started", "Deterministic 20-order workflow started")
@@ -245,13 +308,31 @@ def run_workflow(run_id: str, lesson_id: str | None = None, *, failure_mode=None
         incident = db.execute("SELECT * FROM incidents WHERE run_id=?", (run_id,)).fetchone()
         if lesson_id is None and not unresolved:
             incident_id = str(uuid.uuid4())
-            db.execute("INSERT INTO incidents VALUES(?,?,?,?,?,?,?,?)", (incident_id, run_id, 13, "ambiguous_timeout", "resolved", "Fulfillment timed out after its effect committed", now(), now()))
+            current_failure = failure_class(failure_mode)
+            current_signature = scenario_signature(WORKFLOW_TYPE, current_failure, LESSON_OPERATION)
+            db.execute(
+                """INSERT INTO incidents
+                   (id,run_id,order_no,kind,status,summary,created_at,resolved_at,
+                    workflow_type,failure_class,operation,scenario_signature)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (incident_id, run_id, 13, "ambiguous_timeout", "resolved", "Fulfillment timed out after its effect committed", now(), now(),
+                 WORKFLOW_TYPE, current_failure, LESSON_OPERATION, current_signature),
+            )
             lesson_id = str(uuid.uuid4())
-            db.execute("INSERT INTO lessons VALUES(?,?,?,?,?,?)", (lesson_id, incident_id, "Verify before retry", "Reconstruct committed effects by stable idempotency key before retrying a timed-out operation.", 1, now()))
-            store.event(db, run_id, 13, "fulfillment", "incident_resolved", "Recovery reconstructed the committed fulfillment and avoided a duplicate")
+            db.execute(
+                """INSERT INTO lessons
+                   (id,incident_id,title,guidance,verified,created_at,workflow_type,
+                    failure_class,operation,scenario_signature)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (lesson_id, incident_id, "Verify before retry", "Reconstruct committed effects by stable idempotency key before retrying a timed-out operation.", 1, now(),
+                 WORKFLOW_TYPE, current_failure, LESSON_OPERATION, current_signature),
+            )
+            store.event(db, run_id, 13, LESSON_OPERATION, "incident_resolved", "Recovery reconstructed the committed fulfillment and avoided a duplicate", {"lesson_id": lesson_id, "scenario_signature": current_signature})
             db.execute("UPDATE runs SET lesson_id=? WHERE id=?", (lesson_id, run_id))
         elif lesson_id is not None:
-            store.event(db, run_id, 13, "fulfillment", "lesson_applied", "Prior verified lesson applied during replay", {"lesson_id": lesson_id})
+            lesson = db.execute("SELECT workflow_type, failure_class, operation, scenario_signature FROM lessons WHERE id=?", (lesson_id,)).fetchone()
+            store.event(db, run_id, 13, LESSON_OPERATION, "lesson_match", "Verified persisted lesson matched this scenario", {"lesson_id": lesson_id, **dict(lesson)})
+            store.event(db, run_id, 13, LESSON_OPERATION, "lesson_applied", "Prior verified lesson applied during replay", {"lesson_id": lesson_id})
         transition(db, run_id, "completed")
         db.execute("UPDATE runs SET completed_at=? WHERE id=?", (now(), run_id))
         store.event(db, run_id, None, None, "run_completed", "Workflow completed")
@@ -300,6 +381,8 @@ def get_run(run_id: str):
             result["status"] = "verification_failed"
         result["strategy"] = "reconcile_then_resume" if result["replay_of"] is None else "verified_lesson:reconcile_then_resume"
         result["recovered"] = result["incident_count"] > 0 or result["replay_of"] is not None
+        result["matched_lesson_id"] = result["lesson_id"] if result["replay_of"] is not None else None
+        result["lesson_match"] = result["matched_lesson_id"] is not None
         return result
 
 
@@ -315,7 +398,7 @@ def timeline(run_id: str):
 def incidents():
     with closing(store.connect()) as db:
         rows = []
-        for r in db.execute("SELECT i.*, l.id AS lesson_id, l.verified AS lesson_verified, l.guidance FROM incidents i LEFT JOIN lessons l ON l.incident_id=i.id ORDER BY i.created_at DESC"):
+        for r in db.execute("SELECT i.*, l.id AS lesson_id, l.verified AS lesson_verified, l.guidance, l.workflow_type AS lesson_workflow_type, l.failure_class AS lesson_failure_class, l.operation AS lesson_operation, l.scenario_signature AS lesson_scenario_signature FROM incidents i LEFT JOIN lessons l ON l.incident_id=i.id ORDER BY i.created_at DESC"):
             item = dict(r)
             item["strategy"] = "reconcile_then_resume"
             item["outcome"] = "Verified recovery"
@@ -329,11 +412,12 @@ def replay(run_id: str):
         source = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
         if not source:
             raise HTTPException(404, "Run not found")
-        lesson = db.execute("SELECT * FROM lessons WHERE id=? AND verified=1", (source["lesson_id"],)).fetchone() if source["lesson_id"] else None
+        source_failure = failure_class(source["failure_mode"])
+        lesson = find_matching_lesson(db, WORKFLOW_TYPE, source_failure, LESSON_OPERATION)
         if not lesson:
             raise HTTPException(409, "No verified lesson available for replay")
         new_id = str(uuid.uuid4())
-        db.execute("INSERT INTO runs(id,name,status,created_at,replay_of,lesson_id) VALUES(?,?,?,?,?,?)", (new_id, f"Replay of {run_id}", "queued", now(), run_id, lesson["id"]))
+        db.execute("INSERT INTO runs(id,name,status,created_at,replay_of,lesson_id,failure_mode) VALUES(?,?,?,?,?,?,?)", (new_id, f"Replay of {run_id}", "queued", now(), run_id, lesson["id"], source["failure_mode"]))
         db.commit()
     run_workflow(new_id, lesson["id"])
     return get_run(new_id)
