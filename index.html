@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0b1118" />
+  <title>REVIVA · Reliability Operations</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#top" aria-label="REVIVA home"><span class="brand-mark">↻</span><span>REVIVA</span></a>
+      <p class="eyebrow sidebar-label">OPERATIONS</p>
+      <nav>
+        <a class="nav-item active" href="#overview"><span>⌂</span> Overview</a>
+        <a class="nav-item" href="#runs"><span>◉</span> Run monitor</a>
+        <a class="nav-item" href="#incidents"><span>◌</span> Incident memory</a>
+      </nav>
+      <div class="sidebar-spacer"></div>
+      <div class="sidebar-footer"><div class="status-dot"></div><div><strong>Engine online</strong><small>Last sync <span id="last-sync">just now</span></small></div></div>
+      <button class="demo-link" id="demo-button">↗ Load demo flow</button>
+    </aside>
+
+    <main class="main" id="top">
+      <header class="topbar"><div><p class="eyebrow">RELIABILITY COMMAND CENTER</p><h1>Good morning, Alex <span class="wave">✦</span></h1></div><div class="top-actions"><span class="connection"><i id="connection-dot"></i><span id="connection-label">Checking API</span></span><button class="icon-button" id="refresh-button" title="Refresh data">↻</button><div class="avatar">AR</div></div></header>
+
+      <div class="alert hidden" id="global-alert" role="status"><span>!</span><div><strong id="alert-title">Unable to reach the API</strong><p id="alert-message"></p></div><button id="alert-close">×</button></div>
+
+      <section class="hero" id="overview"><div><div class="pill"><span class="pulse"></span> RECOVERY SYSTEM ACTIVE</div><h2>Turn incidents into<br><em>momentum.</em></h2><p>Run a workflow, watch recovery unfold, and replay what your systems learned.</p></div><div class="hero-orbit"><div class="orbit-ring ring-one"></div><div class="orbit-ring ring-two"></div><span class="orbit-core">↻</span><span class="orbit-node node-one"></span><span class="orbit-node node-two"></span></div></section>
+
+      <section class="section-head" id="runs"><div><p class="eyebrow">CONTROL ROOM</p><h3>Start a recovery run</h3></div><span class="muted">Fast, observable, reversible</span></section>
+      <section class="run-grid">
+        <form class="card run-form" id="run-form"><div class="card-head"><div class="icon-tile violet">⌁</div><div><h4>New workflow run</h4><p>Choose the operation to execute</p></div></div><label for="operation">Operation</label><div class="select-wrap"><select id="operation"><option value="checkout_recovery">Checkout recovery</option><option value="payment_reconciliation">Payment reconciliation</option><option value="queue_replay">Queue replay</option><option value="database_failover">Database failover</option></select></div><label for="environment">Environment</label><div class="select-wrap"><select id="environment"><option value="production">Production</option><option value="staging">Staging</option><option value="sandbox">Sandbox</option></select></div><button class="primary-button" type="submit"><span>Run recovery</span><b>→</b></button><p class="form-hint">⌘ Enter to start · Actions are logged</p></form>
+        <div class="card status-card"><div class="card-head"><div class="icon-tile cyan">◉</div><div><h4>Live run status</h4><p id="run-subtitle">No active run selected</p></div><span class="status-badge idle" id="run-status-badge">IDLE</span></div><div class="run-empty" id="run-empty"><div class="empty-icon">◇</div><strong>Ready when you are</strong><span>Start a workflow to see its recovery timeline here.</span></div><div class="run-detail hidden" id="run-detail"><div class="run-summary"><div><small>RUN ID</small><strong id="run-id">—</strong></div><div><small>DURATION</small><strong id="run-duration">—</strong></div><div><small>STRATEGY</small><strong id="run-strategy">—</strong></div></div><div class="timeline compact" id="timeline"></div><button class="text-button hidden" id="replay-button">↻ Replay learned actions</button></div></div>
+      </section>
+
+      <section class="metrics" aria-label="Operation metrics"><div class="metric-card"><span class="metric-icon green">✓</span><div><small>SUCCESSFUL RUNS</small><strong id="metric-success">—</strong><span class="trend up">↑ 12.4% <i>vs last week</i></span></div></div><div class="metric-card"><span class="metric-icon orange">↯</span><div><small>RECOVERED OPERATIONS</small><strong id="metric-recovered">—</strong><span class="trend up">↑ 8.1% <i>vs last week</i></span></div></div><div class="metric-card"><span class="metric-icon violet">⧉</span><div><small>DUPLICATES PREVENTED</small><strong id="metric-duplicates">—</strong><span class="trend neutral">99.98% <i>dedup accuracy</i></span></div></div><div class="metric-card"><span class="metric-icon cyan">◷</span><div><small>MEDIAN RECOVERY</small><strong id="metric-duration">—</strong><span class="trend up">↓ 18.2% <i>faster this week</i></span></div></div></section>
+
+      <section class="lower-grid"><div class="card memory-card" id="incidents"><div class="card-head"><div class="icon-tile orange">◌</div><div><h4>Incident memory</h4><p>Patterns REVIVA has learned</p></div><button class="more-button" id="incident-refresh">↻</button></div><div id="incident-list" class="incident-list"><div class="skeleton"></div><div class="skeleton short"></div><div class="skeleton"></div></div></div><div class="card checklist-card"><div class="card-head"><div class="icon-tile green">✓</div><div><h4>Verification checklist</h4><p>Guardrails before completion</p></div><span class="check-count" id="check-count">0 / 4</span></div><div class="checklist" id="checklist"><label><input type="checkbox" checked disabled><span><b>Duplicate guard</b><small>Idempotency key verified</small></span><i>✓</i></label><label><input type="checkbox" checked disabled><span><b>State consistency</b><small>Source and target aligned</small></span><i>✓</i></label><label><input type="checkbox" disabled><span><b>Downstream health</b><small>Awaiting active run</small></span><i>○</i></label><label><input type="checkbox" disabled><span><b>Customer impact</b><small>Awaiting active run</small></span><i>○</i></label></div></div></section>
+
+      <section class="card history-card"><div class="card-head"><div><p class="eyebrow">AUDIT TRAIL</p><h3>Incident history & lessons</h3></div><button class="filter-button" id="history-filter">All incidents⌄</button></div><div class="history-table-wrap"><table><thead><tr><th>INCIDENT</th><th>RECOVERY STRATEGY</th><th>OUTCOME</th><th>WHEN</th><th></th></tr></thead><tbody id="history-body"><tr><td colspan="5" class="table-loading">Loading incident history…</td></tr></tbody></table></div></section>
+      <footer><span>REVIVA <b>·</b> Reliability intelligence</span><span>API <code id="api-label">/api</code> <i class="footer-dot"></i></span></footer>
+    </main>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>
