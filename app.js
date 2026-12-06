@@ -1,4 +1,4 @@
-/* REVIVA uses only the browser platform: serve these files from the FastAPI root or any static host. */
+ /* REVIVA uses only the browser platform: serve these files from the FastAPI root or any static host. */
 const API_BASE = window.REVIVA_API_BASE || '';
 const $ = (selector) => document.querySelector(selector);
 const state = { demo: false, run: null, incidents: [] };
